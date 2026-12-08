@@ -1,19 +1,22 @@
 import { db } from './database';
 import { defaultPreferences } from './preferences';
 
-const bundledLibraryVersion = 5;
+const bundledLibraryVersion = 6;
 const editedLessonId = 'f4dcd566-0f1b-4c1a-bf94-c810090530a0';
+const introductionId = '2fd8f034-45fd-47b8-9afd-d6310fcd4716';
 
 export async function installBundledLibrary() {
   if (((await db.preferences.get('default'))?.gameTheoryEnrichmentVersion ?? 0) >= bundledLibraryVersion) return;
 
   const [{ default: archive }, { readProjectBackup }] = await Promise.all([
-    import('@/assets/game-theory-for-life.zip?url'), import('@/engines/backup'),
+    import('@/assets/game-theory-for-life.zip?url&inline'), import('@/engines/backup'),
   ]);
   const response = await fetch(archive, { cache: 'no-store' });
   if (!response.ok) throw new Error('Could not load the bundled book.');
   const project = await readProjectBackup(new File([await response.blob()], 'game-theory-for-life.zip'));
-  if (!project.chapters.some(({ id }) => id === editedLessonId)) throw new Error('The bundled book is out of date.');
+  if (![editedLessonId, introductionId].every((requiredId) => project.chapters.some(({ id }) => id === requiredId))) {
+    throw new Error('The bundled book is out of date.');
+  }
 
   await db.transaction('rw', [db.preferences, db.books, db.chapters, db.paragraphs, db.pdfAssets, db.enrichmentPacks], async () => {
     const preferences = await db.preferences.get('default');
@@ -28,9 +31,15 @@ export async function installBundledLibrary() {
         existing.id === chapter.id || (existing.sourceFileName === chapter.sourceFileName && existing.targetFileName === chapter.targetFileName),
       ))
       .sort((first, second) => first.orderIndex - second.orderIndex);
-    const firstOrderIndex = existingChapters.reduce((last, chapter) => Math.max(last, chapter.orderIndex), -1) + 1;
+    const prependIntroduction = missingChapters.some(({ id }) => id === introductionId);
+    if (prependIntroduction) {
+      await db.chapters.bulkPut(existingChapters.map((chapter) => ({ ...chapter, orderIndex: chapter.orderIndex + 1 })));
+    }
+    let nextOrderIndex = existingChapters.reduce((last, chapter) => Math.max(last, chapter.orderIndex), -1) + 1 + Number(prependIntroduction);
     const missingIds = new Set(missingChapters.map(({ id }) => id));
-    await db.chapters.bulkAdd(missingChapters.map((chapter, index) => ({ ...chapter, bookId: book.id, orderIndex: firstOrderIndex + index })));
+    await db.chapters.bulkAdd(missingChapters.map((chapter) => ({
+      ...chapter, bookId: book.id, orderIndex: chapter.id === introductionId ? 0 : nextOrderIndex++,
+    })));
     await db.paragraphs.bulkAdd(project.paragraphs.filter(({ chapterId }) => missingIds.has(chapterId)));
     await db.pdfAssets.bulkAdd(project.assets.filter(({ chapterId }) => missingIds.has(chapterId)));
 
